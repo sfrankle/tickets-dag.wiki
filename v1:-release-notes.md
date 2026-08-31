@@ -1,4 +1,4 @@
-# v1 — 2026-08-31
+# v1 — Release Notes
 
 Release notes for [PR #1](https://github.com/sfrankle/tickets-dag/pull/1) — `ticket` v1, a config-driven DAG runner that walks a Jira ticket from evaluation to a merged PR. Steps and reviews are declared in YAML; the CLI verb set does not grow when they do.
 
