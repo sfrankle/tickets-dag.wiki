@@ -1,6 +1,6 @@
 # v1 — Release Notes
 
-Release notes for [PR #1](https://github.com/sfrankle/tickets-dag/pull/1) — `ticket` v1, a config-driven DAG runner that walks a Jira ticket from evaluation to a merged PR. Steps and reviews are declared in YAML; the CLI verb set does not grow when they do.
+Release notes for [PR #1](https://github.com/sfrankle/tickets-dag/pull/1) — `ticket` v1, a config-driven DAG runner that walks a tracker ticket from evaluation to a merged PR. Steps and reviews are declared in YAML; the CLI verb set does not grow when they do.
 
 A snapshot of the branch as it merged. What the tool *does* is in `README.md`; the config schema is `examples/config.yml`. This page replaces the spec and plan, which were working artefacts and are not kept.
 
@@ -8,12 +8,13 @@ A snapshot of the branch as it merged. What the tool *does* is in `README.md`; t
 
 - `src/ticket/` — 12 modules: `config`, `store`, `resolve`, `gh`, `steps`, `cli`, `reviews`, `parse`, `effort`, `collect`, `fix`, `errors`
 - `examples/` — config, prompt, and script templates, and a README
-- 236 tests, entirely offline: everything that shells out runs against fake `gh`/`git`/`claude` binaries on `PATH`
+- 255 tests, entirely offline: everything that shells out runs against fake `gh`/`git`/`claude` binaries on `PATH`
 - Two goals settled every trade-off: **spend no tokens a script could save** (deterministic first, cheapest adequate model otherwise), and **structure as configuration, not code**
+- Nothing about one shop's setup is in the engine: the tracker is a configured command, key shape is a configured regex, and the example prompts name no real reviewer, bot, or tracker
 
 ## Design in one screen
 
-A **ticket** is the unit of work, keyed on the Jira key. It owns one or more PRs. Steps belong to the ticket; reviews and findings belong to a PR, because a finding is about a diff.
+A **ticket** is the unit of work, keyed on an opaque ticket key. It owns one or more PRs. Steps belong to the ticket; reviews and findings belong to a PR, because a finding is about a diff.
 
 The engine executes exactly three step kinds — script, gate, handoff. Everything else is a shell script or a prompt the config points at, so adding a step is a YAML edit.
 
@@ -60,6 +61,11 @@ Firm = settled, would need a real reason to reopen. Provisional = works, expecte
 | 29 | Batching fixes | `fix --all` walks the queue, waiting between easy findings; a hard fix never waits | Single-finding `fix`, sequencing left to the user | The bot silently drops a second dispatch, so hand-sequencing fails quietly. A hard fix commits locally, so waiting on the remote head would poll until it gave up | firm |
 | 30 | Lint gate | `[tool.ruff]` rule selection in `pyproject.toml`, ruff pinned to 0.16.5 | Track ruff's defaults | Defaults move between releases; the branch was written against one set and linted against another | firm |
 | 31 | Trust boundary on finding text | Documented in the README, not enforced | Sanitise finding bodies; validate the announced worktree path | Finding text comes from PR comments and reaches both the bot `/edit` instruction and a local session that commits. Acceptable on private repos with one user, but it is real and should be stated | provisional |
+| 32 | Tracker integration | One configured command, `tracker.summary`, with `{key}` substituted | A hardcoded `jira` shell-out; or an adapter per tracker | The engine never learns what a tracker is. Any tracker with a CLI works, and an unset block or a missing binary is a skip rather than an error | firm |
+| 33 | Ticket key shape | Path-safety check in the engine, optional `key_pattern:` in config | A built-in `^[A-Z]+-[0-9]+$` | The key becomes a state file, a lock file, a log directory and a worktree directory. That is the engine's whole interest; shape beyond it is house style | firm |
+| 34 | Review output format | Fixed contract in the engine, documented in the README | Severities and block shape as config | Config would mean generating the review prompts from it to keep the two in sync — for a format the Haiku fallback already tolerates drift from (#8) | firm |
+| 35 | Forge | GitHub via `gh`, stated as scope rather than abstracted | A forge interface with GitLab in mind | The `/review` and `/edit` bot protocol is GitHub-shaped anyway, and an abstraction with no second forge to test against buys nothing | firm |
+| 36 | Example review prompts | Each states the output format in full | One canonical prompt the others reference by path | A `bot` review ships as PR comment text and a `local` review runs in the ticket's checkout, so neither could ever resolve a sibling path | firm |
 
 Two things the spec did not have: `gh.py`, so retry-with-backoff lives in one place instead of in `reviews`, `collect` and `fix`; and `effort.py`, because moving the estimate off the parse path gives parsing and estimating different failure modes and different cost profiles.
 
@@ -89,6 +95,8 @@ Kept because the pattern is worth more than the individual bugs.
 
 **A dry run reported the step as done** — `run_step` returned `StepResult("done")` on the one path that executes nothing.
 
+**Validation that ran after the thing it was meant to guard.** `cmd_track` checked the key, but `main()` takes `store.lock(key)` before dispatching to any write verb, so a key containing a path separator crashed building the lock path instead of being refused. Invisible while the key regex was `^[A-Z][A-Z0-9]*-[0-9]+$`, because nothing unsafe could reach it; loosening the key shape (#33) exposed it immediately. The check now lives at the lock site and covers every verb that takes a key.
+
 **The branch failed its own CI** the moment CI existed: 29 ruff errors, 22 files needing reformatting, all cosmetic. Nothing had ever been run against the new gate. Hence #30.
 
 Smaller, same shape: malformed YAML raised a traceback; `reset` raised `EOFError` in a non-tty; `_tee` could raise `BrokenPipeError`; `gh.pr_head` raised `KeyError` on an unexpected shape; an and/or bug in `gh.sync` let a non-checkout directory fall through to a real fetch.
@@ -98,22 +106,23 @@ Smaller, same shape: malformed YAML raised a traceback; `reset` raised `EOFError
 - **`ticket auto`**, the unattended walk of every row — deferred until the attended path is proven
 - **Multi-PR resolver behaviour** — the model supports several PRs and `--pr` disambiguates, but the resolver only considers the newest
 - **Closing the bot-review quality gap** — bot reviews come back less thorough than local ones; the transport is a one-word edit, the gap is prompt work
-- **Real Jira integration** — `refresh` uses a `jira` binary if one is on `PATH`, else leaves `summary` alone
+- **Anything more than one tracker command** — `refresh` runs `tracker.summary` if it is configured and installed, else leaves `summary` alone. No ticket bodies, no transitions, no writes back
+- **A forge abstraction** — GitHub and `gh` are the contract (#35)
 
 ## Known limitations
 
-- **Prompt files get no variable substitution.** `evaluate.md` opens "Read Jira ticket `$TICKET_KEY`" and the session sees that literally. The variable is in the environment, so it only works if the model shells out — which nothing tells it to do.
+- **Prompt files get no variable substitution.** The example prompts name `$TICKET_KEY` and the session sees that literally. The variable is in the environment, so it only works if the model shells out — which nothing tells it to do.
 - **The hard-fix commit path is not proven end to end.** The fake `claude` never writes files, and in `test_fix` the fake `git` shadows the real one, so the tests prove the argv without proving the commit lands.
 - **The announced worktree path is not validated.** Whatever a handoff prints after `ticket-worktree:` becomes the cwd for later `git` and `claude` calls.
 - **Attribution when two of our reviews are in flight.** A script-parsed body is attributed to the earliest dispatched review with no result yet. The resolver dispatches one at a time, so this is right in practice; two outstanding and out-of-order would swap. Fixing it needs a marker in the review body.
 - **Store documents carry no schema version.** Nothing to key off when the format changes.
-- `main()` takes `store.lock(key)` on the raw, unvalidated key, so a key containing a path separator crashes with `FileNotFoundError` rather than a clean `TicketError`. Narrow — the key is operator-typed on a local single-user CLI.
+- **A bare key is shorthand for `show`, and a verb wins the ambiguity.** Now that keys can look like words, a ticket keyed `refresh` is reachable only as `ticket show refresh`.
 - `FILE_RE` and `effort._items` are marked approximate in source.
 
 ## Verification
 
 ```bash
-uv run pytest                                            # 236 passed
+uv run pytest                                            # 255 passed
 uv run --with ruff==0.16.5 ruff check .
 uv run --with ruff==0.16.5 ruff format --check .
 TICKET_CONFIG=examples/config.yml TICKET_STORE=/tmp/ticket-smoke uv run ticket
